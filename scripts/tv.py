@@ -10,9 +10,8 @@ Usage: tv.py <tv> <command> [args]     tv = an alias from tvs.json | all
   status                 power state and volume
   pair                   request remote access (accept the prompt on the TV)
   on | off               power (idempotent: checks state first)
-  board [force]          power on, then Exit + HDMI to show the Mac mini.
-                         A TV that was already on keeps its input (the HDMI
-                         key cycles) unless "force" is given.
+  board                  power on, then Exit, TV, HDMI to show the Mac mini.
+                         Safe to repeat: every run ends on the same input.
   vol [N | up | down]    show volume, set to N (0-100), or step
   mute [on | off]        toggle, or set explicitly
   key NAME [NAME...]     send remote keys, e.g. key home / key up up enter
@@ -65,6 +64,11 @@ T0 = time.time()
 CONNECT_TRIES = 3  # websocket connection attempts before giving up
 ALLOW_WAIT = 45    # seconds to wait for someone to choose Allow on the TV
 KEY_TRIES = 3      # attempts to deliver a batch of keys
+ON_TIMEOUT = 120     # seconds to wait for a TV to report "on"
+STANDBY_GRACE = 30   # seconds after the first wake packet before trying the power key
+POWER_KEY_WAIT = 30  # seconds to wait after a power key press before any other step
+BOARD_KEYS = ["EXIT", "TV", "HDMI"]  # see the board command
+BOARD_KEY_GAP = 5    # seconds between those keys; the TV needs time to change source
 BOARD_SETTLE = 8  # seconds between power-on and the first key; a guess, see the log
 CLIENT_NAME = base64.b64encode(b"tvctl").decode()
 RC_URL = "/upnp/control/RenderingControl1"
@@ -359,12 +363,16 @@ def run(name, tv, cmd, args):
         log(name, f"on: t=+0.0s power={state}", show=True)
         if state == "on":
             return "already on"
-        # Wake the network side, press power once it answers, and confirm.
-        # The power key is a toggle, so after pressing it wait for the result
-        # instead of pressing again.
+        # Converge on "on" without toggling by accident. Wake-on-LAN is safe to
+        # repeat, so it is the first resort whenever the TV is not on. The power
+        # key is a toggle: a TV that is still starting reports "standby" for a
+        # while, and pressing power then switches it back off (seen on Crystal,
+        # 2026-12-17). So the key is pressed only after the TV has had
+        # STANDBY_GRACE seconds since the first wake packet, and then not again
+        # for POWER_KEY_WAIT seconds.
         start = time.time()
-        deadline = start + 75
-        pressed_until = 0
+        deadline = start + ON_TIMEOUT
+        first_wol = last_wol = pressed_until = 0
         last_error = "TV never answered on the network"
         first = True
         while time.time() < deadline:
@@ -374,34 +382,47 @@ def run(name, tv, cmd, args):
             first = False
             if state == "on":
                 return "on"
-            if state == "standby" and time.time() > pressed_until:
+            now = time.time()
+            if now < pressed_until:
+                pass  # a power key press is still taking effect
+            elif state == "standby" and first_wol and now - first_wol > STANDBY_GRACE:
                 try:
                     send_keys(name, tv, ["POWER"])
-                    pressed_until = time.time() + 20
+                    pressed_until = time.time() + POWER_KEY_WAIT
                     last_error = "power key sent but the TV stayed in standby"
                 except TVError as e:
                     last_error = f"awake on the network but refused the power key: {e}"
                     log(name, f"on: {last_error}", show=True)
                     time.sleep(3)
-            elif state == "unreachable":
+            elif now - last_wol > 6:
                 wake_on_lan(tv)
+                last_wol = now
+                first_wol = first_wol or now
                 log(name, f"on: wake-on-LAN sent to {tv['mac']} (6 packets)", show=True)
+                if state == "standby":
+                    last_error = "wake-on-LAN sent but the TV stayed in standby"
             time.sleep(2)
         raise TVError(f"did not turn on ({last_error})")
 
     if cmd == "board":
-        if args and args != ["force"]:
-            raise TVError("usage: board [force]")
+        if args and args != ["force"]:  # "force" is accepted for old habits; it changes nothing
+            raise TVError("usage: board")
         was = run(name, tv, "on", [])
-        if was == "already on" and not args:
-            return "already on; input left alone (use 'board force' to send Exit + HDMI)"
         if was != "already on":
             log(name, f"board: waiting {BOARD_SETTLE}s for the TV to finish starting", show=True)
             time.sleep(BOARD_SETTLE)
-        send_keys(name, tv, ["EXIT"])
-        time.sleep(2)
-        send_keys(name, tv, ["HDMI"])
-        return "on; sent exit, hdmi"
+        # The HDMI key cycles and the TV cannot say which input it is on, so
+        # pressing HDMI alone alternates between runs. Instead go to a known
+        # place first: Exit closes any overlay, TV selects the TV source
+        # directly, and one HDMI press from there lands on the first HDMI input
+        # with a device. The same keys give the same result on every run.
+        # "input_keys" in tvs.json overrides the sequence for a TV.
+        keys = tv.get("input_keys") or BOARD_KEYS
+        for i, key in enumerate(keys):
+            if i:
+                time.sleep(BOARD_KEY_GAP)
+            send_keys(name, tv, [key])
+        return "on; sent " + ", ".join(k.lower() for k in keys)
 
     if cmd == "vol":
         if not args:

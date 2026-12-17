@@ -17,6 +17,8 @@ scripts/tv.py all off
 
 Run `scripts/tv.py --help` for every command.
 
+A `Makefile` wraps the common ones: `make on`, `make off`, `make status`, and `make share` to open Screen Sharing to the Mac mini (put its hostname in `~/.config/tvctl/mini-host`). `make help` lists them all.
+
 ## Install as a skill
 
 ```
